@@ -272,6 +272,8 @@ def _normalize_geocode_result(item):
         "result_type": result_type,
         "osm_type": item.get("osm_type"),
         "osm_id": item.get("osm_id"),
+        # Nominatim bounding box order: south, north, west, east.
+        "boundingbox": item.get("boundingbox"),
     }
 
 
@@ -408,225 +410,238 @@ def make_destination_data(result, original_query):
 # IMAGE SEARCH
 
 def get_place_image(place_name, destination, keyword, avoid_urls=None):
-    """Find a place-specific photo on Wikimedia Commons.
+    """Find a relevant, place-specific photo on Wikimedia Commons.
 
-    No generic stock-photo fallback is used: if Commons has no suitable
-    result, return an empty image so the template can show a placeholder
-    instead of a misleading photo of another place.
+    Several query variations are tried. Results are filtered using the
+    place name so an unrelated destination/stock image is not displayed.
     """
     place_name = clean_text(place_name)
     destination = clean_text(destination)
+
     if not place_name:
         return {"image": "", "source": ""}
 
-    search_text = f'"{place_name}" {destination}'.strip()
-    params = {
-        "action": "query",
-        "format": "json",
-        "generator": "search",
-        "gsrsearch": search_text,
-        "gsrnamespace": 6,
-        "gsrlimit": 8,
-        "prop": "imageinfo",
-        "iiprop": "url|extmetadata",
-        "iiurlwidth": 1000,
-    }
+    avoided = set(avoid_urls or [])
+    search_queries = [
+        f'"{place_name}" "{destination}"'.strip(),
+        f'"{place_name}"'.strip(),
+        f'{place_name} {destination}'.strip(),
+    ]
+
     commons_headers = {
         **HEADERS,
         "Accept": "application/json",
     }
 
-    try:
-        response = requests.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params=params,
-            headers=commons_headers,
-            timeout=15,
-        )
-        response.raise_for_status()
-        pages = (response.json().get("query") or {}).get("pages") or {}
-    except (requests.RequestException, ValueError) as error:
-        print(f"Wikimedia Commons image search failed for {place_name!r}: {error}")
-        return {"image": "", "source": ""}
+    # Ignore very short words because they often match unrelated filenames.
+    place_words = {
+        word.casefold()
+        for word in re.findall(r"[a-zA-Z0-9]+", place_name)
+        if len(word) > 2
+    }
 
-    avoided = set(avoid_urls or [])
-    for page in pages.values():
-        info_list = page.get("imageinfo") or []
-        if not info_list:
+    for search_text in search_queries:
+        params = {
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrsearch": search_text,
+            "gsrnamespace": 6,
+            "gsrlimit": 15,
+            "prop": "imageinfo",
+            "iiprop": "url|extmetadata",
+            "iiurlwidth": 1000,
+        }
+
+        try:
+            response = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params=params,
+                headers=commons_headers,
+                timeout=12,
+            )
+            response.raise_for_status()
+            pages = (response.json().get("query") or {}).get("pages") or {}
+        except (requests.RequestException, ValueError) as error:
+            print(f"Wikimedia image search failed for {place_name!r}: {error}")
             continue
-        info = info_list[0]
-        image_url = info.get("thumburl") or info.get("url") or ""
-        if not image_url or image_url in avoided:
-            continue
 
-        metadata = info.get("extmetadata") or {}
-        artist = clean_text((metadata.get("Artist") or {}).get("value", ""))
-        license_name = clean_text((metadata.get("LicenseShortName") or {}).get("value", ""))
-        description_url = info.get("descriptionurl", "")
-        # Keep source as a plain URL because the place-details template uses
-        # it as the href for its "View Image Source" link.
-        return {"image": image_url, "source": description_url}
+        candidates = []
+        for page in pages.values():
+            title = clean_text(page.get("title")).casefold()
+            if not title:
+                continue
 
-    print(f"No place-specific Wikimedia Commons photo found for {place_name!r}.")
+            matching_words = sum(1 for word in place_words if word in title)
+            # Do not show a photo whose filename has no connection to the place.
+            if place_words and matching_words == 0:
+                continue
+
+            info_list = page.get("imageinfo") or []
+            if not info_list:
+                continue
+
+            info = info_list[0]
+            image_url = info.get("thumburl") or info.get("url") or ""
+            if not image_url or image_url in avoided:
+                continue
+            if not image_url.lower().split("?", 1)[0].endswith(
+                (".jpg", ".jpeg", ".png", ".webp")
+            ):
+                continue
+
+            candidates.append((
+                matching_words,
+                image_url,
+                info.get("descriptionurl", ""),
+            ))
+
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            _, image_url, source_url = candidates[0]
+            return {"image": image_url, "source": source_url}
+
+    print(f"No matching Wikimedia Commons photo found for {place_name!r}.")
     return {"image": "", "source": ""}
 
 
 # SEARCH PLACES NEAR DESTINATION
 
 def search_places(latitude, longitude, categories, destination, keyword):
-    """Find nearby named places from OpenStreetMap using Overpass API."""
+    """Find named places in the searched destination and filter by interest."""
     if latitude is None or longitude is None:
         return []
 
-    keyword_lower = (keyword or "").casefold()
-    if "food" in keyword_lower or "restaurant" in keyword_lower:
-        tag_filters = [
-            '["amenity"~"^(restaurant|cafe|fast_food|food_court)$"]'
-        ]
-    elif "beach" in keyword_lower:
-        tag_filters = [
-            '["natural"="beach"]',
-            '["leisure"="beach_resort"]',
-            '["tourism"="attraction"]["name"]',
-        ]
-    elif "historic" in keyword_lower or "monument" in keyword_lower:
-        tag_filters = [
-            '["historic"]',
-            '["tourism"~"^(museum|attraction|artwork)$"]',
-        ]
-    elif "shopping" in keyword_lower:
-        tag_filters = [
-            '["shop"]',
-            '["shop"="mall"]',
-            '["amenity"="marketplace"]',
-        ]
-    elif "entertainment" in keyword_lower:
-        tag_filters = [
-            '["leisure"~"^(amusement_arcade|water_park|stadium|sports_centre|theme_park)$"]',
-            '["amenity"~"^(cinema|theatre|arts_centre)$"]',
-        ]
-    elif "adventure" in keyword_lower or "hiking" in keyword_lower:
-        tag_filters = [
-            '["route"="hiking"]',
-            '["sport"~"^(climbing|hiking)$"]',
-            '["tourism"="attraction"]',
-            '["natural"~"^(peak|cave|waterfall)$"]',
-        ]
-    elif "nature" in keyword_lower or "scenic" in keyword_lower:
-        tag_filters = [
-            '["leisure"="park"]',
-            '["natural"~"^(wood|forest|water|peak|waterfall)$"]',
-            '["tourism"="viewpoint"]',
-        ]
+    try:
+        latitude = float(latitude)
+        longitude = float(longitude)
+    except (TypeError, ValueError):
+        return []
+
+    key = clean_text(keyword).casefold()
+
+    # Interest-specific OpenStreetMap tags. Avoid treating every attraction,
+    # sports centre or ordinary shop as a match for an unrelated interest.
+    if "food" in key or "restaurant" in key:
+        filters = ['["amenity"~"^(restaurant|cafe|fast_food|food_court|ice_cream)$"]']
+        allowed = {"amenity": {"restaurant", "cafe", "fast_food", "food_court", "ice_cream"}}
+    elif "beach" in key:
+        filters = ['["natural"="beach"]', '["leisure"="beach_resort"]', '["sport"="surfing"]']
+        allowed = {"natural": {"beach"}, "leisure": {"beach_resort"}, "sport": {"surfing"}}
+    elif "historic" in key or "monument" in key:
+        filters = ['["historic"]', '["tourism"~"^(museum|gallery)$"]', '["heritage"]']
+        allowed = {"historic": None, "tourism": {"museum", "gallery"}, "heritage": None}
+    elif "shopping" in key:
+        filters = ['["shop"~"^(mall|department_store|shopping_centre)$"]', '["amenity"="marketplace"]', '["shop"~"^(clothes|supermarket|gift|jewelry|shoes)$"]']
+        allowed = {"shop": {"mall", "department_store", "shopping_centre", "clothes", "supermarket", "gift", "jewelry", "shoes"}, "amenity": {"marketplace"}}
+    elif "entertainment" in key:
+        filters = ['["amenity"~"^(cinema|theatre|arts_centre|nightclub)$"]', '["leisure"~"^(water_park|amusement_arcade|bowling_alley|escape_game|miniature_golf)$"]', '["tourism"="theme_park"]']
+        allowed = {"amenity": {"cinema", "theatre", "arts_centre", "nightclub"}, "leisure": {"water_park", "amusement_arcade", "bowling_alley", "escape_game", "miniature_golf"}, "tourism": {"theme_park"}}
+    elif "adventure" in key or "hiking" in key:
+        filters = ['["sport"~"^(climbing|surfing|diving|paragliding)$"]', '["route"="hiking"]', '["natural"~"^(peak|cave|waterfall|cliff)$"]', '["leisure"="water_park"]']
+        allowed = {"sport": {"climbing", "surfing", "diving", "paragliding"}, "route": {"hiking"}, "natural": {"peak", "cave", "waterfall", "cliff"}, "leisure": {"water_park"}}
+    elif "nature" in key or "scenic" in key:
+        filters = ['["leisure"~"^(park|nature_reserve)$"]', '["natural"~"^(wood|forest|water|peak|waterfall|wetland|beach)$"]', '["tourism"="viewpoint"]']
+        allowed = {"leisure": {"park", "nature_reserve"}, "natural": {"wood", "forest", "water", "peak", "waterfall", "wetland", "beach"}, "tourism": {"viewpoint"}}
     else:
-        tag_filters = [
-            '["tourism"~"^(attraction|museum|viewpoint)$"]',
-            '["historic"]',
-        ]
+        return []
 
-    # Ask Overpass once per selected interest; only named features are useful
-    # for the place cards and package workflow.
+    def matches_interest(tags):
+        for tag, values in allowed.items():
+            value = clean_text(tags.get(tag)).casefold()
+            if tag in tags and (values is None or value in values):
+                return True
+        return False
+
+    # Prefer the actual searched area's Nominatim bounding box. This works
+    # for cities, towns, districts and states instead of assuming every
+    # destination is a 50-km circle around its centre point.
+    bbox_clause = None
+    try:
+        geo_results = geocode_destination(destination, limit=5)
+        best = select_best_result(geo_results, destination)
+        if best:
+            bbox = best.get("boundingbox") or []
+            if len(bbox) == 4:
+                south, north, west, east = map(float, bbox)
+                if south < north and west < east:
+                    bbox_clause = f"({south},{west},{north},{east})"
+    except (requests.RequestException, ValueError, TypeError) as error:
+        print("Could not get destination boundary; using nearby radius:", error)
+
     selectors = []
-    for tag_filter in tag_filters:
-        selectors.extend([
-            f'nwr(around:20000,{float(latitude)},{float(longitude)}){tag_filter}["name"];'
-        ])
-    query = "[out:json][timeout:25];(" + "".join(selectors) + ");out center tags;"
+    for tag_filter in filters:
+        if bbox_clause:
+            selectors.append(f'nwr{bbox_clause}{tag_filter}["name"];')
+        else:
+            selectors.append(f'nwr(around:50000,{latitude},{longitude}){tag_filter}["name"];')
 
+    query = "[out:json][timeout:45];(" + "".join(selectors) + ");out center tags;"
     elements = []
     last_error = None
 
-    for overpass_url in OVERPASS_URLS:
+    for server in OVERPASS_URLS:
         try:
-            response = requests.post(
-                overpass_url,
-                data={"data": query},
-                headers=HEADERS,
-                timeout=45,
-            )
+            response = requests.post(server, data={"data": query}, headers=HEADERS, timeout=60)
             response.raise_for_status()
             elements = response.json().get("elements", [])
-            # An empty valid result is still a successful response; do not
-            # overload other public instances by repeating the same query.
+            last_error = None
             break
         except (requests.RequestException, ValueError) as error:
             last_error = error
-            print(f"Overpass server failed ({overpass_url}): {error}")
-            continue
+            print(f"Overpass server failed ({server}): {error}")
 
-    # Fallback: if every Overpass instance fails (or returns no matches),
-    # make one respectful Nominatim search instead of returning immediately.
-    # Nominatim is rate-limited by nominatim_get(), so do not loop/retry here.
-    if not elements:
-        if last_error:
-            print(f"Overpass unavailable; trying Nominatim fallback: {last_error}")
-        else:
-            print("Overpass returned no matches; trying Nominatim fallback.")
-
+    # If Overpass fails or returns no matching entries, use Nominatim search.
+    if last_error or not any(matches_interest(e.get("tags") or {}) for e in elements):
         try:
-            fallback_query = f"{keyword or 'tourist attraction'} in {destination}"
-            nominatim_response = nominatim_get("search", {
-                "q": fallback_query,
-                "format": "jsonv2",
-                "addressdetails": 1,
-                "limit": 10,
-            })
-            fallback_results = nominatim_response.json()
-
-            for result in fallback_results:
-                osm_type = clean_text(result.get("osm_type")).lower()
-                osm_id = result.get("osm_id")
-                lat = result.get("lat")
-                lon = result.get("lon")
-                name = clean_text(result.get("name"))
-                if not name:
-                    name = clean_text(result.get("display_name", "")).split(",")[0]
-                if not (osm_type and osm_id and lat and lon and name):
+            fallback = nominatim_get("search", {
+                "q": f"{clean_text(keyword)} in {clean_text(destination)}",
+                "format": "jsonv2", "addressdetails": 1,
+                "namedetails": 1, "limit": 30, "accept-language": "en"
+            }).json()
+            for item in fallback:
+                osm_type = clean_text(item.get("osm_type")).lower()
+                osm_id = item.get("osm_id")
+                name = clean_text(item.get("name")) or clean_text(item.get("display_name", "").split(",")[0])
+                if osm_type not in {"node", "way", "relation"} or not osm_id or not name:
                     continue
-
-                address_data = result.get("address") or {}
-                tags = {
-                    "name": name,
-                    "addr:city": address_data.get("city") or address_data.get("town") or address_data.get("village", ""),
-                    "addr:state": address_data.get("state", ""),
-                    "addr:country": address_data.get("country", ""),
-                    "tourism": result.get("type") or result.get("class") or "attraction",
-                }
+                cls = clean_text(item.get("class")).casefold()
+                typ = clean_text(item.get("type")).casefold()
+                mapped = {cls: typ} if cls else {}
+                if cls in {"amenity", "shop", "leisure", "natural", "historic", "tourism", "sport", "route"}:
+                    mapped[cls] = typ
+                if not matches_interest(mapped):
+                    continue
+                lat, lon = item.get("lat"), item.get("lon")
+                if lat is None or lon is None:
+                    continue
+                address = item.get("address") or {}
                 elements.append({
-                    "type": osm_type,
-                    "id": osm_id,
-                    "lat": float(lat),
-                    "lon": float(lon),
-                    "tags": tags,
+                    "type": osm_type, "id": osm_id,
+                    "lat": float(lat), "lon": float(lon),
+                    "tags": {
+                        "name": name, **mapped,
+                        "addr:city": address.get("city") or address.get("town") or address.get("village", ""),
+                        "addr:state": address.get("state", ""),
+                        "addr:country": address.get("country", "")
+                    }
                 })
-
-            print(f"Nominatim fallback returned {len(elements)} places for {destination!r} / {keyword!r}")
         except (requests.RequestException, ValueError, TypeError) as error:
-            print(f"Nominatim fallback failed: {error}")
-            return []
+            print("Nominatim place fallback failed:", error)
 
-        if not elements:
-            print("No places found from Overpass or Nominatim fallback.")
-            return []
-
-    generic_names = {
-        "park", "restaurant", "cafe", "shop", "mall", "playground",
-        "attraction", "tourist attraction", "market",
-    }
+    generic_names = {"park", "restaurant", "cafe", "shop", "mall", "playground", "attraction", "tourist attraction", "market"}
     places = []
-    seen_ids = set()
-    seen_names = set()
-    seen_coords = set()
-    seen_images = set()
+    seen_ids, seen_names, seen_coords = set(), set(), set()
 
     for element in elements:
         tags = element.get("tags") or {}
+        if not matches_interest(tags):
+            continue
         name = clean_text(tags.get("name"))
         if not name or name.casefold() in generic_names:
             continue
 
-        osm_type = clean_text(element.get("type"))
-        osm_id = element.get("id")
+        osm_type, osm_id = clean_text(element.get("type")), element.get("id")
         if not osm_type or not osm_id:
             continue
         place_id = f"{osm_type}:{osm_id}"
@@ -634,83 +649,68 @@ def search_places(latitude, longitude, categories, destination, keyword):
             continue
 
         center = element.get("center") or element
-        lat = center.get("lat")
-        lon = center.get("lon")
+        lat, lon = center.get("lat"), center.get("lon")
         if lat is None or lon is None:
             continue
-
         try:
-            coord_key = (round(float(lat), 4), round(float(lon), 4))
+            lat, lon = float(lat), float(lon)
         except (TypeError, ValueError):
             continue
+
+        # When a bounding box is known, ensure each returned feature lies
+        # inside it. This prevents nearby places outside the chosen area.
+        if bbox_clause:
+            if not (south <= lat <= north and west <= lon <= east):
+                continue
+        else:
+            # Fallback radius check when no destination boundary is available.
+            from math import radians, sin, cos, sqrt, atan2
+            r = 6371
+            p1, p2 = radians(latitude), radians(lat)
+            dp = radians(lat - latitude)
+            dl = radians(lon - longitude)
+            a = sin(dp / 2) ** 2 + cos(p1) * cos(p2) * sin(dl / 2) ** 2
+            distance = 2 * r * atan2(sqrt(a), sqrt(1 - a))
+            if distance > 50:
+                continue
+
+        coord_key = (round(lat, 4), round(lon, 4))
         normalized_name = re.sub(r"[^a-z0-9]+", " ", name.casefold()).strip()
-        name_key = normalized_name
-        if name_key in seen_names or coord_key in seen_coords:
+        if normalized_name in seen_names or coord_key in seen_coords:
             continue
 
-        # For Thanjavur searches, avoid accidentally mixing in results from
-        # similarly named places outside Tamil Nadu.
-        if (destination or "").strip().casefold() in {"thanjavur", "tanjore"}:
-            place_state = clean_text(tags.get("addr:state")).casefold()
-            place_country = clean_text(tags.get("addr:country")).casefold()
-            if place_state and place_state not in {"tamil nadu", "tn"}:
-                continue
-            if place_country and place_country not in {"india", "in"}:
-                continue
-
-        category = next(
-            (f"{key}={value}" for key, value in tags.items()
-             if key in {"tourism", "historic", "amenity", "leisure", "natural", "shop"}),
-            "OpenStreetMap place",
-        )
+        category = next((f"{tag}={value}" for tag, value in tags.items() if tag in allowed and value), "OpenStreetMap place")
         address_parts = [
             clean_text(tags.get("addr:street")),
             clean_text(tags.get("addr:city") or tags.get("addr:town")),
             clean_text(tags.get("addr:state")),
-            clean_text(tags.get("addr:country")),
+            clean_text(tags.get("addr:country"))
         ]
-        address = ", ".join(part for part in address_parts if part) or destination
+        address = ", ".join(part for part in address_parts if part) or clean_text(destination)
 
         media_image = clean_text(tags.get("image"))
         image_source = ""
         if not media_image:
-            image_data = get_place_image(name, destination, keyword, seen_images)
-            media_image = image_data.get("image", "")
-            image_source = image_data.get("source", "")
-
-        if media_image in seen_images:
-            image_data = get_place_image(
-                name + str(osm_id), destination, keyword, seen_images
-            )
+            image_data = get_place_image(name, destination, keyword)
             media_image = image_data.get("image", "")
             image_source = image_data.get("source", "")
 
         seen_ids.add(place_id)
-        seen_names.add(name_key)
+        seen_names.add(normalized_name)
         seen_coords.add(coord_key)
-        if media_image:
-            seen_images.add(media_image)
-
         places.append({
-            "name": name,
-            "address": address,
-            "city": clean_text(tags.get("addr:city") or tags.get("addr:town")) or destination,
+            "name": name, "address": address,
+            "city": clean_text(tags.get("addr:city") or tags.get("addr:town")) or clean_text(destination),
             "state": clean_text(tags.get("addr:state")),
             "country": clean_text(tags.get("addr:country")),
-            "latitude": lat,
-            "longitude": lon,
-            "place_id": place_id,
-            "category": category,
-            "image": media_image,
-            "image_source": image_source,
+            "latitude": lat, "longitude": lon,
+            "place_id": place_id, "category": category,
+            "image": media_image, "image_source": image_source
         })
-        if len(places) >= 10:
+        if len(places) >= 15:
             break
 
-    print(
-        f"OpenStreetMap search for destination={destination!r}, "
-        f"interest={keyword!r}: {len(places)} places found"
-    )
+    print(f"OSM search destination={destination!r}, interest={keyword!r}: {len(places)} matches")
     return places
 
 
